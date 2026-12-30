@@ -280,6 +280,19 @@ fn enclosing_class(mut n: Node, text: &str) -> String {
     String::new()
 }
 
+/// The field or local a created object is put in: `_x = new T()`, `var x = new T { .. }`.
+fn holder_name<'t>(creation: Node, text: &'t str) -> Option<&'t str> {
+    let mut p = creation.parent()?;
+    if p.kind() == "equals_value_clause" {
+        p = p.parent()?;
+    }
+    match p.kind() {
+        "assignment_expression" => prop_name(p.child_by_field_name("left")?, text),
+        "variable_declarator" => Some(&text[p.child_by_field_name("name")?.byte_range()]),
+        _ => None,
+    }
+}
+
 /// `DrawnUi.Draw.SkiaButton+ButtonLabel` -> (`ButtonLabel`, `DrawnUi.Draw`); generics dropped.
 fn split_type(t: &str) -> (&str, &str) {
     let t = t.split(['`', '<']).next().unwrap_or(t);
@@ -372,10 +385,11 @@ impl<'t> Matcher<'t, '_> {
     }
 
     /// The element a root control is, when exactly one host view in the code takes an element of
-    /// its type as `Content` (`new Canvas { Content = CreateMainLayout() }`). Narrowed to the class
+    /// its type as `Content` (`new Canvas { Content = CreateMainLayout() }`, or a statement
+    /// `_drawn.Content = CreateMainLayout();` on a host the class creates). Narrowed to the class
     /// named by the root's `host` hint, else to classes holding a field reported under the root.
     fn canvas_content(&mut self, root: usize) -> Option<Made<'t>> {
-        const HOSTS: [&str; 2] = ["Canvas", "DrawnView"];
+        const HOSTS: [&str; 4] = ["Canvas", "DrawnView", "DrawnUiElement", "DrawnUiView"];
         let rn = &self.rt.nodes[root];
         let short = split_type(&rn.type_name).0.to_string();
         let host = rn.host.clone();
@@ -386,21 +400,46 @@ impl<'t> Matcher<'t, '_> {
                 .filter(|&i| fi.source.nodes[i].role == SourceRole::Element && fi.source.nodes[i].name.as_deref().is_some_and(|n| HOSTS.contains(&split_type(n).0)))
                 .map(|i| fi.handles[i])
                 .collect();
-            for h in hosts {
-                let class = enclosing_class(h, self.files[f].text);
+            let text = fi.text;
+            let mut values: Vec<(String, Node<'t>)> = vec![];
+            for &h in &hosts {
                 let Some(init) = initializer(h) else { continue };
                 for a in items(init).into_iter().filter(|a| a.kind() == "assignment_expression") {
-                    let text = self.files[f].text;
-                    if a.child_by_field_name("left").and_then(|l| prop_name(l, text)) != Some("Content") {
-                        continue;
+                    if a.child_by_field_name("left").and_then(|l| prop_name(l, text)) == Some("Content")
+                        && let Some(value) = a.child_by_field_name("right")
+                    {
+                        values.push((enclosing_class(h, text), value));
                     }
-                    let Some(value) = a.child_by_field_name("right") else { continue };
-                    for item in self.eval(f, value, None, &[]) {
-                        if let Item::One(made) = item
-                            && self.short_name(&made).as_deref() == Some(short.as_str())
-                        {
-                            candidates.push((class.clone(), made));
-                        }
+                }
+            }
+            // The fields and locals that hold a host, with their class.
+            let held: Vec<(String, String)> = hosts.iter().filter_map(|&h| Some((enclosing_class(h, text), holder_name(h, text)?.to_string()))).collect();
+            let mut assigns = vec![];
+            collect_kind(fi.root, "assignment_expression", &mut assigns);
+            for a in assigns {
+                let Some(left) = a.child_by_field_name("left").filter(|l| l.kind() == "member_access_expression") else { continue };
+                let part = |n: Node<'t>, field: &str| n.child_by_field_name(field).filter(|_| n.kind() == "member_access_expression");
+                let named = |n: Node<'t>, name: &str| part(n, "name").is_some_and(|x| &text[x.byte_range()] == name);
+                let Some(mut host) = part(left, "expression").filter(|_| named(left, "Content")) else { continue };
+                // `_drawn.Canvas.Content = ..`: the canvas of a host.
+                if named(host, "Canvas")
+                    && let Some(x) = part(host, "expression").filter(|x| x.kind() != "this")
+                {
+                    host = x;
+                }
+                let class = enclosing_class(a, text);
+                if let Some(value) = a.child_by_field_name("right")
+                    && prop_name(host, text).is_some_and(|h| held.iter().any(|(c, n)| *c == class && n == h))
+                {
+                    values.push((class, value));
+                }
+            }
+            for (class, value) in values {
+                for item in self.eval(f, value, None, &[]) {
+                    if let Item::One(made) = item
+                        && self.short_name(&made).as_deref() == Some(short.as_str())
+                    {
+                        candidates.push((class.clone(), made));
                     }
                 }
             }
@@ -608,6 +647,19 @@ impl<'t> Matcher<'t, '_> {
                 if matches!(out.last(), Some(Item::Stop(..))) {
                     break;
                 }
+            }
+            return out;
+        }
+        // Items between `#if DEBUG` and `#endif`: an app the designer is attached to is a Debug build.
+        // Under any other condition the code does not say whether they are there.
+        if e.kind() == "preproc_if" {
+            let cond = e.child_by_field_name("condition");
+            if e.child_by_field_name("alternative").is_some() || cond.is_none_or(|c| &text[c.byte_range()] != "DEBUG") {
+                return vec![Item::Stop(f, e)];
+            }
+            let mut out = vec![];
+            for item in items(e).into_iter().filter(|x| Some(*x) != cond && !x.is_error()) {
+                out.extend(self.eval(f, expr_of(item), ctx, via));
             }
             return out;
         }

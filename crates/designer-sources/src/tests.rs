@@ -600,6 +600,8 @@ fn hello_sources() -> Option<Vec<(String, String)>> {
     }
     let mut out = vec![];
     collect(&drawnui_repo().join(r"src\Wpf\Samples\HelloWpf"), &mut out);
+    // The pages every head shares.
+    collect(&drawnui_repo().join(r"src\Shared\Samples\Hello.Shared"), &mut out);
     (!out.is_empty()).then_some(out)
 }
 
@@ -887,6 +889,81 @@ fn a_canvas_content_anchors_a_root_without_fields() {
     assert_eq!(keys.first().map(|k| k.1.as_str()), Some("OtherPage.Build/0/Content/0"), "{keys:?}");
 }
 
+/// A window that sets its root with a statement (`_drawn.Content = CreateContent();`), as the WPF
+/// starter does; the page keeps its state in locals, so no field of it names a control.
+const WINDOW: &str = r#"namespace Demo;
+public class MainWindow : System.Windows.Window
+{
+    private readonly DrawnUiElement _drawn;
+
+    public MainWindow()
+    {
+        _drawn = new DrawnUiElement() { Gestures = GesturesMode.Lock };
+        _drawn.Content = CreateContent();
+        Content = _drawn;
+    }
+
+    private SkiaControl CreateContent()
+    {
+        return new SkiaLayer()
+        {
+            Children =
+            {
+                CreateMainContent(),
+#if DEBUG
+                new SkiaLabelFps() { FontSize = 11 },
+#endif
+            }
+        };
+    }
+
+    protected SkiaControl CreateMainContent()
+    {
+        var taps = 0;
+        SkiaLabel counter = null;
+
+        return new SkiaStack()
+        {
+            Children =
+            {
+                new SkiaLabel("Title") { FontSize = 28 },
+                new SkiaLabel("Nothing tapped yet") { FontSize = 14 }.Assign(out counter),
+            }
+        };
+    }
+}
+"#;
+
+#[test]
+fn a_root_set_by_a_statement_is_matched_without_fields() {
+    let n = |id, parent, t: &str| designer_protocol::Node { id, parent, type_name: format!("DrawnUi.Draw.{t}"), ..Default::default() };
+    let tree = designer_protocol::Tree {
+        revision: 1,
+        nodes: vec![n(1, None, "SkiaLayer"), n(2, Some(1), "SkiaStack"), n(3, Some(2), "SkiaLabel"), n(4, Some(2), "SkiaLabel"), n(5, Some(1), "SkiaLabelFps")],
+        ..Default::default()
+    };
+    let write = |code: &str, node: u64, from: &str, to: &str| {
+        let v = value_from_runtime("System.Double", from, to).unwrap();
+        set_property(&[("MainWindow.cs".to_string(), code.to_string())], &tree, node, "FontSize", &v).map(|e| e.text)
+    };
+    assert_eq!(write(WINDOW, 3, "28", "30").unwrap(), WINDOW.replace("FontSize = 28", "FontSize = 30"));
+    assert_eq!(write(WINDOW, 4, "14", "15").unwrap(), WINDOW.replace("FontSize = 14", "FontSize = 15"));
+    assert_eq!(write(WINDOW, 5, "11", "12").unwrap(), WINDOW.replace("FontSize = 11", "FontSize = 12"));
+    // Through the host's canvas, and a host held by a local.
+    let canvas = WINDOW.replace("_drawn.Content = ", "_drawn.Canvas.Content = ");
+    assert!(write(&canvas, 3, "28", "30").is_ok());
+    let local = WINDOW.replace("_drawn = new DrawnUiElement", "var drawn = new DrawnUiElement").replace("_drawn.Content", "drawn.Content");
+    assert!(write(&local, 3, "28", "30").is_ok());
+    // Under a condition the code cannot tell, the control is left alone.
+    let other = WINDOW.replace("#if DEBUG", "#if WINDOWS");
+    assert!(write(&other, 3, "28", "30").is_ok());
+    assert!(write(&other, 5, "11", "12").is_err());
+    // The content of an ordinary control is not the root, and of two roots none is guessed.
+    let card = WINDOW.replace("_drawn = new DrawnUiElement()", "_drawn = new SkiaShape()");
+    assert!(write(&card, 3, "28", "30").is_err());
+    let two = WINDOW.replace("        Content = _drawn;", "        _drawn.Content = new SkiaLayer();");
+    assert!(write(&two, 3, "28", "30").is_err());
+}
 #[test]
 fn code_set_names_come_from_the_creating_code() {
     let (files, mut tree) = maui_case(false, |_| {});
