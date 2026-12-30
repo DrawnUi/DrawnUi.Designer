@@ -384,9 +384,35 @@ impl<'t> Matcher<'t, '_> {
         }
     }
 
+    /// Whether a name the class uses comes from its XAML (`x:Name`): the class loads its XAML, and
+    /// no C# part of it declares the name.
+    fn named_in_xaml(&self, class: &str, name: &str) -> bool {
+        const DECLARES: [&str; 5] = ["variable_declarator", "property_declaration", "parameter", "declaration_expression", "foreach_statement"];
+        let mut loads_xaml = false;
+        for fi in &self.files {
+            let mut calls = vec![];
+            collect_kind(fi.root, "invocation_expression", &mut calls);
+            loads_xaml |= calls.into_iter().any(|c| {
+                c.child_by_field_name("function").and_then(|f| prop_name(f, fi.text)) == Some("InitializeComponent") && enclosing_class(c, fi.text) == class
+            });
+            for kind in DECLARES {
+                let mut found = vec![];
+                collect_kind(fi.root, kind, &mut found);
+                let declares = |d: Node| {
+                    let id = d.child_by_field_name(if kind == "foreach_statement" { "left" } else { "name" });
+                    id.is_some_and(|n| &fi.text[n.byte_range()] == name) && enclosing_class(d, fi.text) == class
+                };
+                if found.into_iter().any(declares) {
+                    return false;
+                }
+            }
+        }
+        loads_xaml
+    }
+
     /// The element a root control is, when exactly one host view in the code takes an element of
     /// its type as `Content` (`new Canvas { Content = CreateMainLayout() }`, or a statement
-    /// `_drawn.Content = CreateMainLayout();` on a host the class creates). Narrowed to the class
+    /// `_drawn.Content = CreateMainLayout();` on a host the class creates or names in its XAML). Narrowed to the class
     /// named by the root's `host` hint, else to classes holding a field reported under the root.
     fn canvas_content(&mut self, root: usize) -> Option<Made<'t>> {
         const HOSTS: [&str; 4] = ["Canvas", "DrawnView", "DrawnUiElement", "DrawnUiView"];
@@ -429,7 +455,7 @@ impl<'t> Matcher<'t, '_> {
                 }
                 let class = enclosing_class(a, text);
                 if let Some(value) = a.child_by_field_name("right")
-                    && prop_name(host, text).is_some_and(|h| held.iter().any(|(c, n)| *c == class && n == h))
+                    && prop_name(host, text).is_some_and(|h| held.iter().any(|(c, n)| *c == class && n == h) || self.named_in_xaml(&class, h))
                 {
                     values.push((class, value));
                 }

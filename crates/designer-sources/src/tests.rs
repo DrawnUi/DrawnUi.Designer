@@ -964,6 +964,37 @@ fn a_root_set_by_a_statement_is_matched_without_fields() {
     let two = WINDOW.replace("        Content = _drawn;", "        _drawn.Content = new SkiaLayer();");
     assert!(write(&two, 3, "28", "30").is_err());
 }
+
+#[test]
+fn a_root_put_in_a_host_named_in_xaml_is_matched() {
+    let n = |id, parent, t: &str| designer_protocol::Node { id, parent, type_name: format!("DrawnUi.Draw.{t}"), ..Default::default() };
+    let tree = designer_protocol::Tree { revision: 1, nodes: vec![n(1, None, "SkiaLayer"), n(2, Some(1), "SkiaLabel")], ..Default::default() };
+    const PAGE: &str = r#"namespace Demo;
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        var root = new SkiaLayer { Children = { new SkiaLabel { FontSize = 28 } } };
+        Drawn.Content = root;
+    }
+}
+"#;
+    let write = |files: &[(&str, &str)]| {
+        let files: Vec<_> = files.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect();
+        set_property(&files, &tree, 2, "FontSize", &value_from_runtime("System.Double", "28", "30").unwrap()).map(|e| e.text)
+    };
+    assert_eq!(write(&[("MainWindow.xaml.cs", PAGE)]).unwrap(), PAGE.replace("28", "30"));
+    assert!(write(&[("MainWindow.xaml.cs", &PAGE.replace("Drawn.Content", "this.Drawn.Canvas.Content"))]).is_ok());
+    // A name the class declares itself, here or in another part, is no XAML host.
+    let part = "namespace Demo;\npublic partial class MainWindow { private SkiaShape Drawn = new SkiaShape(); }\n";
+    assert!(write(&[("MainWindow.xaml.cs", PAGE), ("MainWindow.Parts.cs", part)]).is_err());
+    let prop = "namespace Demo;\npublic partial class MainWindow { public SkiaShape Drawn { get; } }\n";
+    assert!(write(&[("MainWindow.xaml.cs", PAGE), ("MainWindow.Parts.cs", prop)]).is_err());
+    // A class without XAML names nothing there, and of two roots none is guessed.
+    assert!(write(&[("MainWindow.xaml.cs", &PAGE.replace("        InitializeComponent();\n", ""))]).is_err());
+    assert!(write(&[("MainWindow.xaml.cs", &PAGE.replace("Drawn.Content = root;", "Drawn.Content = root;\n        Other.Content = new SkiaLayer();"))]).is_err());
+}
 #[test]
 fn code_set_names_come_from_the_creating_code() {
     let (files, mut tree) = maui_case(false, |_| {});
